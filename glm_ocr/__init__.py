@@ -1,4 +1,4 @@
-"""GLM-OCR CLI - OCR processing via Ollama or vLLM."""
+"""GLM-OCR CLI - OCR processing via Ollama, vLLM, or local transformers."""
 
 __version__ = "0.1.0"
 __author__ = "Ruben Fernandez Fuertes"

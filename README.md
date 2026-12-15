@@ -46,7 +46,7 @@ glm-ocr paper.pdf --dry-run
 Output writing follows the shared [`ocr-output-contract`](https://github.com/r-uben/ocr-output-contract),
 so glm's output is byte-structure-identical to every sibling OCR engine:
 
-- Default output root is `<input-parent>/ocr/`; `-o`/`--output-dir` overrides it but is never required.
+- Default output root is `<input-parent>/ocr/`; `-o`/`--output` (`--output-dir`) overrides it but is never required.
 - One aggregated `<root>/<rel/dir>/<stem>/<stem>.md` per document, mirroring the input subtree (so
   same-basename files in different folders never collide), with every page under a `## Page N` header.
 - The markdown body is **clean** — no YAML frontmatter. All provenance lives in `metadata.json`

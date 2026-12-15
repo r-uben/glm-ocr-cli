@@ -3,17 +3,20 @@
 import base64
 import io
 import logging
+import os
 from pathlib import Path
+from typing import Any
 
 from PIL import Image
 
-from glm_ocr.backends.base import Backend, TransientError
+from glm_ocr.backends.base import Backend, TransientError, validate_response_text
 from glm_ocr.config import settings
-from glm_ocr.utils import clean_ocr_output, resize_image_if_needed
+from glm_ocr.utils import clean_ocr_output, redact_credentials, resize_image_if_needed
 
 logger = logging.getLogger(__name__)
 
 VLLM_DEFAULT_URL = "http://localhost:8080/v1"
+VLLM_DEFAULT_HF_MODEL = "zai-org/GLM-OCR"
 
 
 class VLLMBackend(Backend):
@@ -26,6 +29,7 @@ class VLLMBackend(Backend):
         max_dimension: int | None = None,
         max_retries: int | None = None,
         retry_delay: float | None = None,
+        api_key: str | None = None,
     ):
         super().__init__(
             model_name=model_name,
@@ -34,8 +38,21 @@ class VLLMBackend(Backend):
             retry_delay=retry_delay if retry_delay is not None else settings.retry_delay,
         )
         self.base_url = base_url or getattr(settings, "vllm_base_url", None) or VLLM_DEFAULT_URL
-        self._client = None
-        logger.info(f"Initialized VLLMBackend with model: {self.model_name} at {self.base_url}")
+        self._api_key = (
+            api_key
+            or getattr(settings, "vllm_api_key", None)
+            or os.environ.get("OPENAI_API_KEY")
+            or "EMPTY"
+        )
+        self._client: Any = None
+        logger.info(
+            f"Initialized VLLMBackend with model: {self.model_name} at {redact_credentials(self.base_url)}"
+        )
+
+    def _secrets(self) -> tuple[str, ...]:
+        if self._api_key and self._api_key.upper() != "EMPTY":
+            return (self._api_key,)
+        return ()
 
     @property
     def backend_name(self) -> str:
@@ -49,17 +66,18 @@ class VLLMBackend(Backend):
 
         try:
             import openai
-        except ImportError:
+        except ImportError as e:
             raise RuntimeError(
                 "openai package is required for vLLM backend. "
                 "Install with: pip install 'glm-ocr-cli[vllm]'"
-            )
+            ) from e
 
-        logger.info(f"Connecting to vLLM at {self.base_url}")
+        safe_url = redact_credentials(self.base_url, self._secrets())
+        logger.info(f"Connecting to vLLM at {safe_url}")
 
         self._client = openai.OpenAI(
             base_url=self.base_url,
-            api_key="EMPTY",  # vLLM doesn't require a real API key
+            api_key=self._api_key,
         )
 
         # Verify connection by listing models
@@ -69,14 +87,21 @@ class VLLMBackend(Backend):
             logger.debug(f"Available models: {model_ids}")
 
             if self.model_name not in model_ids:
-                logger.warning(
-                    f"Model '{self.model_name}' not found in available models: {model_ids}. "
-                    f"Proceeding anyway as vLLM may use different model naming."
-                )
+                if self.model_name == "glm-ocr" and VLLM_DEFAULT_HF_MODEL in model_ids:
+                    logger.info(
+                        f"Resolved default model 'glm-ocr' to served model '{VLLM_DEFAULT_HF_MODEL}'"
+                    )
+                    self.model_name = VLLM_DEFAULT_HF_MODEL
+                else:
+                    logger.warning(
+                        f"Model '{self.model_name}' not found in available models: {model_ids}. "
+                        f"Proceeding anyway as vLLM may use different model naming."
+                    )
         except Exception as e:
+            safe_err = redact_credentials(str(e), self._secrets())
             raise RuntimeError(
-                f"Failed to connect to vLLM at {self.base_url}: {e}. Is the vLLM server running?"
-            )
+                f"Failed to connect to vLLM at {safe_url}: {safe_err}. Is the vLLM server running?"
+            ) from e
 
         self.model = True
         logger.info(f"Connected to vLLM, model '{self.model_name}' ready")
@@ -88,6 +113,8 @@ class VLLMBackend(Backend):
 
     def _image_to_base64_url(self, image: Image.Image) -> str:
         """Convert PIL Image to base64 data URL for OpenAI API."""
+        if image.mode not in ("RGB", "L"):
+            image = image.convert("RGB")
         buffer = io.BytesIO()
         image.save(buffer, format="JPEG", quality=95)
         b64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
@@ -97,6 +124,7 @@ class VLLMBackend(Backend):
         """Make the vLLM API call, raising TransientError for retryable failures."""
         import openai
 
+        secrets = self._secrets()
         try:
             response = self._client.chat.completions.create(
                 model=self.model_name,
@@ -118,20 +146,37 @@ class VLLMBackend(Backend):
                 max_tokens=8192,
                 temperature=0.0,
             )
-            return response.choices[0].message.content or ""
+            if not getattr(response, "choices", None):
+                raise ValueError("Empty response: finish_reason=FINISH_REASON_UNSPECIFIED")
+            choice = response.choices[0]
+            content = choice.message.content if getattr(choice, "message", None) else ""
+            finish_reason = getattr(choice, "finish_reason", None)
+            return validate_response_text(content, finish_reason)
 
         except openai.APITimeoutError as e:
-            raise TransientError(f"vLLM request timed out: {e}", original=e)
+            raise TransientError(
+                f"vLLM request timed out: {redact_credentials(str(e), secrets)}", original=e
+            ) from e
         except openai.APIConnectionError as e:
-            raise TransientError(f"Lost connection to vLLM: {e}", original=e)
+            raise TransientError(
+                f"Lost connection to vLLM: {redact_credentials(str(e), secrets)}", original=e
+            ) from e
         except openai.RateLimitError as e:
-            raise TransientError(f"vLLM rate limit: {e}", original=e)
+            code = getattr(e, "status_code", 429) or 429
+            raise TransientError(
+                f"vLLM rate limit (HTTP {code}): {redact_credentials(str(e), secrets)}", original=e
+            ) from e
         except openai.InternalServerError as e:
-            raise TransientError(f"vLLM server error: {e}", original=e)
+            code = getattr(e, "status_code", 500) or 500
+            raise TransientError(
+                f"vLLM server error (HTTP {code}): {redact_credentials(str(e), secrets)}",
+                original=e,
+            ) from e
         except openai.APIStatusError as e:
-            if e.status_code in {502, 503, 504}:
-                raise TransientError(f"vLLM HTTP {e.status_code}: {e}", original=e)
-            raise RuntimeError(f"vLLM API error (HTTP {e.status_code}): {e}")
+            safe_err = redact_credentials(str(e), secrets)
+            if e.status_code in {408, 429, 500, 502, 503, 504}:
+                raise TransientError(f"vLLM HTTP {e.status_code}: {safe_err}", original=e) from e
+            raise RuntimeError(f"vLLM API error (HTTP {e.status_code}): {safe_err}") from e
 
     def process_image(
         self,
@@ -148,9 +193,8 @@ class VLLMBackend(Backend):
             image_path = Path(image)
             if not image_path.exists():
                 raise FileNotFoundError(f"Image not found: {image_path}")
-            image = Image.open(image_path)
-            if image.mode != "RGB":
-                image = image.convert("RGB")
+            with Image.open(image_path) as opened:
+                image = opened.convert("RGB") if opened.mode != "RGB" else opened.copy()
 
         if prompt is None:
             prompt = self.get_prompt(task)
@@ -162,5 +206,5 @@ class VLLMBackend(Backend):
 
         raw_text = self._retry(self._call_vllm_api, image_url, prompt)
         if return_raw:
-            return raw_text
-        return clean_ocr_output(raw_text)
+            return str(raw_text)
+        return str(clean_ocr_output(raw_text))

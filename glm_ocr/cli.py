@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 import click
+from ocr_output_contract import RootIndex, resolve_output_root
 from rich.console import Console
 from rich.table import Table
 
@@ -18,10 +19,9 @@ from glm_ocr import __version__
 from glm_ocr.backends import create_backend
 from glm_ocr.config import settings
 from glm_ocr.processor import process
-from glm_ocr.utils import collect_files, is_pdf_file, setup_logging
+from glm_ocr.utils import collect_files, is_pdf_file, redact_credentials, setup_logging
 
 console = Console()
-err_console = Console(stderr=True)
 
 
 def print_banner(quiet: bool = False) -> None:
@@ -57,7 +57,7 @@ def _run_dry_run(input_path: Path, output_dir: Path | None, quiet: bool) -> None
 
     if quiet:
         for f in files:
-            console.print(str(f))
+            click.echo(str(f))
         return
 
     table = Table(title="Files to process (dry run)", show_header=True, header_style="bold")
@@ -117,7 +117,9 @@ def cli(ctx: click.Context) -> None:
 @click.argument("input_path", type=click.Path(exists=True, path_type=Path))
 @click.option(
     "-o",
+    "--output",
     "--output-dir",
+    "output_dir",
     type=click.Path(path_type=Path),
     default=None,
     help="Output root (default: <input-parent>/ocr/). Writes <stem>/<stem>.md per document.",
@@ -149,9 +151,20 @@ def cli(ctx: click.Context) -> None:
     is_flag=True,
     help="Extract and describe embedded figures from PDFs with AI captions.",
 )
-@click.option("--dpi", type=int, default=200, show_default=True, help="PDF rendering DPI.")
 @click.option(
-    "-w", "--workers", type=int, default=1, help="Parallel workers for PDF pages (default: 1)."
+    "--dpi",
+    type=click.IntRange(min=1),
+    default=200,
+    show_default=True,
+    help="PDF rendering DPI.",
+)
+@click.option(
+    "-w",
+    "--workers",
+    type=click.IntRange(min=1),
+    default=1,
+    show_default=True,
+    help="Parallel workers for PDF pages.",
 )
 @click.option(
     "--max-dim",
@@ -188,7 +201,7 @@ def cli(ctx: click.Context) -> None:
     is_flag=True,
     help="Suppress non-error output. Print output .md paths only (useful for scripting).",
 )
-@click.option("--verbose", is_flag=True, help="Enable verbose (DEBUG) logging.")
+@click.option("-v", "--verbose", is_flag=True, help="Enable verbose (DEBUG) logging.")
 @click.pass_context
 def process_cmd(
     ctx: click.Context,
@@ -225,14 +238,14 @@ def process_cmd(
         glm-ocr image.jpg --task formula
         glm-ocr paper.pdf -q | xargs ls -la
     """
-    setup_logging(level=settings.log_level, verbose=verbose)
+    setup_logging(level=settings.log_level, verbose=verbose, quiet=quiet)
 
     if dry_run:
         print_banner(quiet=quiet)
         try:
             _run_dry_run(input_path, output_dir=output_dir, quiet=quiet)
         except Exception as e:
-            err_console.print(f"[red]error:[/red] {e}")
+            click.echo(f"error: {redact_credentials(str(e))}", err=True)
             sys.exit(1)
         return
 
@@ -240,15 +253,17 @@ def process_cmd(
 
     backend_type = backend or settings.backend
     # --model default=None so GLM_OCR_MODEL_NAME / settings.model_name take effect.
-    resolved_model = model_name or settings.model_name
+    resolved_model = model_name or settings.model_name or "glm-ocr"
 
     try:
+        collect_files(input_path, output_dir=output_dir)
         backend_instance = create_backend(
             backend_type=backend_type,
             model_name=resolved_model,
             max_dimension=max_dimension,
             ollama_url=settings.ollama_url,
             vllm_base_url=vllm_base_url or settings.vllm_base_url,
+            vllm_api_key=settings.vllm_api_key,
         )
         backend_instance.load_model()
 
@@ -269,20 +284,31 @@ def process_cmd(
 
         backend_instance.unload_model()
     except Exception as e:
-        err_console.print(f"[red]error:[/red] {e}")
+        click.echo(f"error: {redact_credentials(str(e))}", err=True)
         sys.exit(1)
 
     total = outcome.completed + outcome.failed + outcome.partial
     if quiet:
         for path in outcome.outputs:
-            console.print(path)
+            click.echo(path)
     else:
         console.print(f"[dim]{outcome.completed}/{total} document(s) completed[/dim]")
-        if outcome.has_failures:
-            err_console.print(
-                f"[yellow]{outcome.failed} failed, {outcome.partial} partial:[/yellow] "
-                + ", ".join(outcome.failures)
-            )
+
+    if outcome.has_failures:
+        output_root = resolve_output_root(input_path, output_dir)
+        index = RootIndex(output_root)
+        details: list[str] = []
+        for rel_key in outcome.failures:
+            entry = index.get(rel_key)
+            err_msg = entry.get("error") if isinstance(entry, dict) else None
+            if err_msg:
+                details.append(f"{rel_key}: {redact_credentials(str(err_msg))}")
+            else:
+                details.append(rel_key)
+        click.echo(
+            f"error: {outcome.failed} failed, {outcome.partial} partial — " + "; ".join(details),
+            err=True,
+        )
 
     # Uniform exit policy (canon §6): nonzero if any document/page failed.
     if outcome.exit_code != 0:
@@ -309,14 +335,14 @@ def info() -> None:
     if settings.backend == "ollama":
         from glm_ocr.backends.ollama import OllamaBackend
 
-        ob = OllamaBackend()
+        ob = OllamaBackend(model_name=settings.model_name)
         running = ob._check_ollama_running()
         model_ok = ob._check_model_available() if running else False
-        sys_table.add_row("Ollama URL", settings.ollama_url)
+        sys_table.add_row("Ollama URL", redact_credentials(settings.ollama_url))
         sys_table.add_row("Ollama Running", "Yes" if running else "No")
-        sys_table.add_row("glm-ocr Model", "Available" if model_ok else "Not found")
+        sys_table.add_row(f"{settings.model_name} Model", "Available" if model_ok else "Not found")
     elif settings.backend == "vllm":
-        sys_table.add_row("vLLM URL", settings.vllm_base_url)
+        sys_table.add_row("vLLM URL", redact_credentials(settings.vllm_base_url))
 
     console.print(sys_table)
 
@@ -344,25 +370,52 @@ def info() -> None:
     console.print("  --task figure     Figure description\n")
 
 
+_PROCESS_VALUE_OPTIONS = frozenset(
+    {
+        "-o",
+        "--output",
+        "--output-dir",
+        "--model",
+        "--prompt",
+        "--task",
+        "--dpi",
+        "-w",
+        "--workers",
+        "--max-dim",
+        "--backend",
+        "--vllm-url",
+    }
+)
+
+
+def _should_insert_process(argv: list[str]) -> bool:
+    """Return True when bare CLI args target ``process`` without naming a subcommand."""
+    known_subcommands = {"process", "info"}
+    idx = 0
+    saw_process_opt = False
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--":
+            return idx + 1 < len(argv)
+        if arg in ("--help", "-h", "--version"):
+            return saw_process_opt
+        if arg in _PROCESS_VALUE_OPTIONS:
+            saw_process_opt = True
+            idx += 2
+            continue
+        if arg.startswith("-"):
+            saw_process_opt = True
+            idx += 1
+            continue
+        return arg not in known_subcommands
+    return False
+
+
 def main() -> None:
-    """Entry point. Auto-inserts 'process' when first arg is a file/directory path."""
+    """Entry point. Auto-inserts 'process' when invoked with an input path directly."""
     argv = sys.argv[1:]
-
-    if argv:
-        known_subcommands = {"process", "info"}
-
-        first_non_option_index = None
-        for idx, arg in enumerate(argv):
-            if not arg.startswith("-"):
-                first_non_option_index = idx
-                break
-
-        if first_non_option_index is not None:
-            candidate = argv[first_non_option_index]
-            if candidate not in known_subcommands and Path(candidate).exists():
-                argv = argv[:first_non_option_index] + ["process"] + argv[first_non_option_index:]
-                sys.argv = [sys.argv[0], *argv]
-
+    if _should_insert_process(argv):
+        sys.argv = [sys.argv[0], "process", *argv]
     cli(obj={})
 
 

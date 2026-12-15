@@ -3,12 +3,13 @@
 import logging
 import threading
 from pathlib import Path
+from typing import Any
 
 from PIL import Image
 
 from glm_ocr.backends.base import Backend
 from glm_ocr.config import settings
-from glm_ocr.utils import clean_ocr_output, resize_image_if_needed
+from glm_ocr.utils import clean_ocr_output, redact_credentials, resize_image_if_needed
 
 logger = logging.getLogger(__name__)
 
@@ -33,8 +34,8 @@ class TransformersBackend(Backend):
             retry_delay=retry_delay if retry_delay is not None else settings.retry_delay,
         )
         self._device = device
-        self._model = None
-        self._processor = None
+        self._model: Any = None
+        self._processor: Any = None
         # A single HuggingFace model/processor instance is shared across all
         # callers; ``model.generate()`` is NOT thread-safe. With --workers>1 the
         # processor fans page OCR (and figure analysis) out to a ThreadPoolExecutor
@@ -72,21 +73,27 @@ class TransformersBackend(Backend):
         try:
             import torch
             from transformers import AutoProcessor, GlmOcrForConditionalGeneration
-        except ImportError:
+        except ImportError as e:
             raise RuntimeError(
                 "transformers and torch are required for the transformers backend. "
                 "Install with: pip install 'glm-ocr-cli[transformers]'"
-            )
+            ) from e
 
         device = self._resolve_device()
         logger.info(f"Loading {self.model_name} on {device}...")
 
-        self._processor = AutoProcessor.from_pretrained(self.model_name)
-        self._model = GlmOcrForConditionalGeneration.from_pretrained(
-            self.model_name,
-            torch_dtype=torch.bfloat16,
-            device_map="auto",
-        )
+        try:
+            self._processor = AutoProcessor.from_pretrained(self.model_name)
+            self._model = GlmOcrForConditionalGeneration.from_pretrained(
+                self.model_name,
+                torch_dtype=torch.bfloat16,
+                device_map="auto",
+            )
+        except Exception as e:
+            raise RuntimeError(
+                f"Failed to load transformers model '{self.model_name}': "
+                f"{redact_credentials(str(e))}"
+            ) from e
 
         self.model = True
         logger.info(f"Model loaded on {self._model.device}")
@@ -141,7 +148,7 @@ class TransformersBackend(Backend):
 
             # Decode only the generated tokens (skip input)
             generated = output[0][inputs["input_ids"].shape[1] :]
-            return self._processor.decode(generated, skip_special_tokens=True)
+            return str(self._processor.decode(generated, skip_special_tokens=True))
 
     def process_image(
         self,
@@ -158,9 +165,8 @@ class TransformersBackend(Backend):
             image_path = Path(image)
             if not image_path.exists():
                 raise FileNotFoundError(f"Image not found: {image_path}")
-            image = Image.open(image_path)
-            if image.mode != "RGB":
-                image = image.convert("RGB")
+            with Image.open(image_path) as opened:
+                image = opened.convert("RGB") if opened.mode != "RGB" else opened.copy()
 
         if prompt is None:
             prompt = self.get_prompt(task)
@@ -171,5 +177,5 @@ class TransformersBackend(Backend):
 
         raw_text = self._retry(self._generate, image, prompt)
         if return_raw:
-            return raw_text
-        return clean_ocr_output(raw_text)
+            return str(raw_text)
+        return str(clean_ocr_output(raw_text))

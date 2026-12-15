@@ -41,6 +41,10 @@ class Settings(BaseSettings):
         default="http://localhost:8080/v1",
         description="vLLM OpenAI-compatible API URL",
     )
+    vllm_api_key: str | None = Field(
+        default=None,
+        description="Optional API key for vLLM / OpenAI-compatible server",
+    )
 
     # Image preprocessing
     max_dimension: int = Field(
@@ -67,7 +71,7 @@ class Settings(BaseSettings):
 
     # Logging
     log_level: str = Field(
-        default="INFO",
+        default="WARNING",
         description="Logging level",
     )
     verbose: bool = Field(

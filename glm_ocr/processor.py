@@ -51,7 +51,7 @@ from PIL import Image
 from tqdm import tqdm
 
 from glm_ocr.config import settings
-from glm_ocr.utils import collect_files, is_pdf_file, load_image
+from glm_ocr.utils import collect_files, is_pdf_file, load_image, redact_credentials
 
 if TYPE_CHECKING:
     from glm_ocr.backends.base import Backend
@@ -138,6 +138,7 @@ class DocResult:
 
     source: Path
     pages: list[str] = field(default_factory=list)
+    page_numbers: list[int] = field(default_factory=list)
     figures_md: str = ""
     processing_time: float = 0.0
     page_errors: dict[int, str] = field(default_factory=dict)
@@ -158,17 +159,11 @@ class DocResult:
         be VISIBLE in status/exit, never a silent ``completed``); ``completed``
         only when every page AND every requested figure succeeded.
         """
-        if self.error is not None and not self.pages:
+        if not self.pages:
             return Status.FAILED
-        if self.pages and not self.page_errors and self.error is None:
-            # All pages clean — but a figure-channel failure still degrades the
-            # doc to partial so the user who asked for figures is not told the
-            # run "completed" while a figure was lost / could not be described.
-            return Status.PARTIAL if self.figure_errors else Status.COMPLETED
-        succeeded = self.page_count - len(self.page_errors)
-        if succeeded > 0:
+        if self.page_errors or self.figure_errors or self.error is not None:
             return Status.PARTIAL
-        return Status.FAILED
+        return Status.COMPLETED
 
 
 class OCRProcessor:
@@ -213,7 +208,7 @@ class OCRProcessor:
                 mat = fitz.Matrix(zoom, zoom)
                 for page_num in range(len(pdf_document)):
                     pix = pdf_document[page_num].get_pixmap(matrix=mat)
-                    images.append(Image.frombytes("RGB", [pix.width, pix.height], pix.samples))
+                    images.append(Image.frombytes("RGB", (pix.width, pix.height), pix.samples))
                 logger.info(f"Converted {len(images)} pages from {pdf_path.name}")
         except Exception as e:
             raise RuntimeError(f"Failed to convert PDF {pdf_path}: {e}") from e
@@ -335,10 +330,11 @@ class OCRProcessor:
                 )
             return self._backend.process_image(figure.image, prompt=prompt), None
         except Exception as e:
+            safe_err = redact_credentials(str(e))
             logger.error(
-                f"Failed to analyze figure {figure.figure_num} on page {figure.page_num}: {e}"
+                f"Failed to analyze figure {figure.figure_num} on page {figure.page_num}: {safe_err}"
             )
-            return "", str(e)
+            return "", safe_err
 
     def _analyze_figures(self, figures: list[FigureInfo], show_progress: bool = True) -> list[str]:
         """Populate figure descriptions in place; return analysis-failure messages.
@@ -415,13 +411,16 @@ class OCRProcessor:
         images: list[Image.Image],
         prompt: str | None,
         show_progress: bool,
-    ) -> tuple[list[str], dict[int, str]]:
-        """OCR a list of page images, returning (page_texts, page_errors).
+        *,
+        source_name: str = "",
+    ) -> tuple[list[str], list[int], dict[int, str]]:
+        """OCR a list of page images, returning (pages, page_numbers, page_errors).
 
-        Serial and parallel paths share ONE error policy (canon-aligned, fixes
-        the audit's --workers-dependent semantics): a page that raises OR returns
-        empty/whitespace text is recorded in ``page_errors`` and gets an explicit
-        failure stub in its slot, keeping page numbering aligned.
+        Serial and parallel paths share ONE error policy: a page that raises OR
+        returns empty/whitespace text is recorded in ``page_errors`` and omitted
+        from ``pages`` (no failure placeholders are written as valid pages),
+        while ``page_numbers`` preserves the 1-indexed page identity of every
+        succeeded page.
         """
         page_errors: dict[int, str] = {}
 
@@ -430,10 +429,10 @@ class OCRProcessor:
                 image, prompt=prompt, task=self.task, return_raw=self.raw
             )
             if not text or not text.strip():
-                raise ValueError("empty OCR response (no text returned)")
+                raise ValueError("Empty response: finish_reason=STOP")
             return text
 
-        pages: list[str] = [""] * len(images)
+        succeeded_map: dict[int, str] = {}
         if self.workers == 1:
             iterator = (
                 tqdm(enumerate(images, 1), total=len(images), desc="OCR pages", unit="page")
@@ -442,11 +441,12 @@ class OCRProcessor:
             )
             for idx, image in iterator:
                 try:
-                    pages[idx - 1] = ocr_one(idx, image)
+                    succeeded_map[idx] = ocr_one(idx, image)
                 except Exception as e:
-                    logger.error(f"OCR failed for page {idx}: {e}")
-                    page_errors[idx] = str(e)
-                    pages[idx - 1] = f"*[OCR failed for page {idx}]*"
+                    safe_err = redact_credentials(str(e))
+                    label = f"{source_name} (page {idx})" if source_name else f"page {idx}"
+                    logger.error(f"Error processing {label}: {safe_err}")
+                    page_errors[idx] = safe_err
         else:
             with ThreadPoolExecutor(max_workers=self.workers) as executor:
                 futures = {
@@ -460,16 +460,20 @@ class OCRProcessor:
                 for future in as_completed(futures):
                     idx = futures[future]
                     try:
-                        pages[idx - 1] = future.result()
+                        succeeded_map[idx] = future.result()
                     except Exception as e:
-                        logger.error(f"OCR failed for page {idx}: {e}")
-                        page_errors[idx] = str(e)
-                        pages[idx - 1] = f"*[OCR failed for page {idx}]*"
+                        safe_err = redact_credentials(str(e))
+                        label = f"{source_name} (page {idx})" if source_name else f"page {idx}"
+                        logger.error(f"Error processing {label}: {safe_err}")
+                        page_errors[idx] = safe_err
                     if pbar:
                         pbar.update(1)
                 if pbar:
                     pbar.close()
-        return pages, page_errors
+
+        succeeded_nums = sorted(succeeded_map)
+        succeeded_texts = [succeeded_map[idx] for idx in succeeded_nums]
+        return succeeded_texts, succeeded_nums, page_errors
 
     def process_file(
         self,
@@ -488,7 +492,9 @@ class OCRProcessor:
                 images = self._pdf_to_images(file_path)
                 if self.extract_images:
                     self._save_page_images(images, doc_dir)
-                pages, page_errors = self._ocr_pages(images, prompt, show_progress)
+                pages, page_numbers, page_errors = self._ocr_pages(
+                    images, prompt, show_progress, source_name=file_path.name
+                )
 
                 figures_md = ""
                 figure_errors: list[str] = []
@@ -510,6 +516,7 @@ class OCRProcessor:
                 return DocResult(
                     source=file_path,
                     pages=pages,
+                    page_numbers=page_numbers,
                     figures_md=figures_md,
                     processing_time=time.time() - start,
                     page_errors=page_errors,
@@ -518,17 +525,24 @@ class OCRProcessor:
 
             # Single image input -> one page.
             image = load_image(file_path)
-            pages, page_errors = self._ocr_pages([image], prompt, show_progress)
+            pages, page_numbers, page_errors = self._ocr_pages(
+                [image], prompt, show_progress, source_name=file_path.name
+            )
             return DocResult(
                 source=file_path,
                 pages=pages,
+                page_numbers=page_numbers,
                 processing_time=time.time() - start,
                 page_errors=page_errors,
             )
         except Exception as e:
-            logger.error(f"Failed to process {file_path}: {e}")
+            safe_err = redact_credentials(str(e))
+            logger.error(f"Error processing {file_path.name}: {safe_err}")
             return DocResult(
-                source=file_path, pages=[], processing_time=time.time() - start, error=str(e)
+                source=file_path,
+                pages=[],
+                processing_time=time.time() - start,
+                error=safe_err,
             )
 
     # ------------------------------------------------------------------
@@ -579,7 +593,7 @@ class OCRProcessor:
     def _build_doc_metadata(
         self,
         result: DocResult,
-        markdown_path: Path,
+        markdown_path: Path | None,
         output_root: Path,
         prompt: str | None,
     ) -> DocMetadata:
@@ -602,6 +616,9 @@ class OCRProcessor:
         # conformance schema accepts, unlike the old "sha256:unreadable" stub),
         # which can never equal a real digest so a later readable run reprocesses.
         checksum = failure_checksum(result.source)
+        output_rel = (
+            markdown_path.relative_to(output_root).as_posix() if markdown_path is not None else ""
+        )
         return DocMetadata(
             status=status,
             checksum=checksum,
@@ -609,7 +626,7 @@ class OCRProcessor:
             backend=self._backend.backend_name,
             processing_time=result.processing_time,
             timestamp=utc_timestamp(),
-            output_path=str(markdown_path.relative_to(output_root)),
+            output_path=output_rel,
             pages=result.page_count,
             error=error,
             fingerprint=self.fingerprint(prompt),
@@ -623,25 +640,33 @@ class OCRProcessor:
         doc_dir: Path,
         index: RootIndex,
         prompt: str | None = None,
-    ) -> tuple[DocMetadata, Path]:
+    ) -> tuple[DocMetadata, Path | None]:
         """Write the aggregated markdown + BOTH metadata levels for one document.
 
-        Output is always written (even on failure) so failures are recorded with
-        ``status=failed`` per the canon. The single ``<stem>/<stem>.md``
-        aggregates every page under ``## Page N`` headers with NO frontmatter.
+        Metadata is always written (even on failure) so failures are recorded
+        with ``status=failed`` per the canon. Failed documents write NO markdown
+        placeholder file (any stale ``.md`` at the target path is removed);
+        completed and partial documents write only succeeded pages under
+        ``## Page N`` headers with NO frontmatter.
         """
         doc_dir.mkdir(parents=True, exist_ok=True)
         markdown_path = markdown_path_for(doc_dir, rel_key)
 
-        body = assemble_pages(result.pages) if result.pages else "*[OCR Failed]*\n"
-        if result.figures_md:
-            body = body + result.figures_md
-        markdown_path.write_text(body, encoding="utf-8")
+        written_path: Path | None = None
+        if result.status is Status.FAILED:
+            if markdown_path.exists():
+                markdown_path.unlink()
+        else:
+            body = assemble_pages(result.pages, page_numbers=result.page_numbers or None)
+            if result.figures_md:
+                body = body + result.figures_md
+            markdown_path.write_text(body, encoding="utf-8")
+            written_path = markdown_path
 
-        meta = self._build_doc_metadata(result, markdown_path, output_root, prompt)
+        meta = self._build_doc_metadata(result, written_path, output_root, prompt)
         write_doc_metadata(doc_dir, rel_key, meta)
         index.record(rel_key, meta)
-        return meta, markdown_path
+        return meta, written_path
 
 
 def process(
@@ -746,7 +771,7 @@ def process(
         outcome.add(
             meta.status,
             detail=None if meta.status is Status.COMPLETED else rel_key,
-            output_path=str(markdown_path),
+            output_path=str(markdown_path) if markdown_path is not None else None,
         )
 
     return outcome

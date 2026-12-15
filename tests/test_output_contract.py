@@ -119,25 +119,29 @@ def test_no_frontmatter_explicit(tmp_path):
 
 
 def test_failed_document_recorded_and_exits_nonzero(tmp_path):
-    """An empty model response -> status=failed, nonzero exit (no silent 0-byte ok)."""
+    """An empty model response -> status=failed, no placeholder .md, nonzero exit."""
     pdf = tmp_path / "blank.pdf"
     _make_pdf(pdf, pages=1)
     out = tmp_path / "out"
 
     outcome = process(pdf, FakeBackend(text="   "), output_dir=out, show_progress=False)
     assert outcome.exit_code != 0
+    assert outcome.outputs == []
 
     assert_conforms(
         out,
         [ExpectedDoc(rel_key="blank.pdf", status="failed")],
         require_failures_nonzero_exit=True,
     )
+    assert not (out / "blank" / "blank.md").exists()
     doc_meta = json.loads((out / "blank" / "metadata.json").read_text())
     assert doc_meta["status"] == "failed"
+    assert doc_meta["output_path"] == ""
+    assert doc_meta["pages"] == 0
 
 
 def test_partial_pdf_conforms_with_partial_status(tmp_path):
-    """One page ok, one empty -> partial, recorded, nonzero exit (uniform policy)."""
+    """One page ok, one empty -> partial, only succeeded page written, nonzero exit."""
     pdf = tmp_path / "mixed.pdf"
     _make_pdf(pdf, pages=2)
     out = tmp_path / "out"
@@ -156,11 +160,109 @@ def test_partial_pdf_conforms_with_partial_status(tmp_path):
 
     assert_conforms(
         out,
-        [ExpectedDoc(rel_key="mixed.pdf", pages=2, status="partial")],
+        [ExpectedDoc(rel_key="mixed.pdf", pages=1, status="partial")],
         require_failures_nonzero_exit=True,
     )
+    body = (out / "mixed" / "mixed.md").read_text()
+    assert "## Page 1" in body
+    assert "good content" in body
+    assert "OCR failed" not in body
+    assert "OCR Failed" not in body
     doc_meta = json.loads((out / "mixed" / "metadata.json").read_text())
+    assert doc_meta["status"] == "partial"
     assert "error" in doc_meta
+
+
+def test_partial_pdf_preserves_later_page_number(tmp_path):
+    """If page 1 fails and page 2 succeeds, output preserves '## Page 2' with no placeholder."""
+    pdf = tmp_path / "mixed2.pdf"
+    _make_pdf(pdf, pages=2)
+    out = tmp_path / "out"
+
+    class FirstFails(FakeBackend):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def process_image(self, image, prompt=None, task="text", return_raw=False):
+            self.calls += 1
+            return "" if self.calls == 1 else "second page text"
+
+    outcome = process(pdf, FirstFails(), output_dir=out, show_progress=False)
+    assert outcome.exit_code != 0
+    assert_conforms(
+        out,
+        [ExpectedDoc(rel_key="mixed2.pdf", pages=1, status="partial")],
+        require_failures_nonzero_exit=True,
+    )
+    body = (out / "mixed2" / "mixed2.md").read_text()
+    assert "## Page 2" in body
+    assert "## Page 1" not in body
+    assert "second page text" in body
+
+
+def test_image_dir_input_canonical_layout_and_partial_salvage(tmp_path):
+    """Image-dir input (socr per-page PNG mode): page_0002_png/page_0002.md layout,
+    succeeded pages preserved on disk when a sibling fails, no failure placeholders."""
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    for name in ("page_0001.png", "page_0002.png", "page_0003.png"):
+        Image.new("RGB", (40, 40), "white").save(images_dir / name)
+    out = tmp_path / "out"
+
+    class FailSecondImage(FakeBackend):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def process_image(self, image, prompt=None, task="text", return_raw=False):
+            self.calls += 1
+            if self.calls == 2:
+                return "   "  # empty response on page_0002.png
+            return f"TEXT-{self.calls}"
+
+    outcome = process(images_dir, FailSecondImage(), output_dir=out, show_progress=False)
+    assert outcome.exit_code == 1
+    assert (out / "page_0001_png" / "page_0001.md").exists()
+    assert not (out / "page_0002_png" / "page_0002.md").exists()
+    assert (out / "page_0003_png" / "page_0003.md").exists()
+
+    assert_conforms(
+        out,
+        [
+            ExpectedDoc(rel_key="page_0001.png", pages=1, status="completed"),
+            ExpectedDoc(rel_key="page_0002.png", status="failed"),
+            ExpectedDoc(rel_key="page_0003.png", pages=1, status="completed"),
+        ],
+        require_failures_nonzero_exit=True,
+    )
+    assert "TEXT-1" in (out / "page_0001_png" / "page_0001.md").read_text()
+    assert "TEXT-3" in (out / "page_0003_png" / "page_0003.md").read_text()
+    failed_meta = json.loads((out / "page_0002_png" / "metadata.json").read_text())
+    assert failed_meta["status"] == "failed"
+    assert failed_meta["output_path"] == ""
+    assert "finish_reason=STOP" in failed_meta["error"]
+
+
+def test_failed_reprocess_removes_stale_markdown(tmp_path):
+    """A failed --reprocess removes stale .md from an earlier completed run."""
+    pdf = tmp_path / "doc.pdf"
+    _make_pdf(pdf, pages=1)
+    out = tmp_path / "out"
+
+    out1 = process(pdf, FakeBackend(text="valid"), output_dir=out, show_progress=False)
+    assert out1.exit_code == 0
+    md = out / "doc" / "doc.md"
+    assert md.exists()
+
+    out2 = process(pdf, FakeBackend(text=""), output_dir=out, reprocess=True, show_progress=False)
+    assert out2.exit_code == 1
+    assert not md.exists()
+    assert_conforms(
+        out,
+        [ExpectedDoc(rel_key="doc.pdf", status="failed")],
+        require_failures_nonzero_exit=True,
+    )
 
 
 def test_nested_batch_conforms_no_basename_collision(tmp_path):
