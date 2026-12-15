@@ -1,6 +1,7 @@
 """Utility functions for GLM-OCR CLI."""
 
 import logging
+import os
 import re
 from pathlib import Path
 
@@ -13,17 +14,21 @@ PDF_EXTENSION = ".pdf"
 SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS | {PDF_EXTENSION}
 
 
-def setup_logging(level: str = "WARNING", verbose: bool = False) -> logging.Logger:
+def setup_logging(
+    level: str = "WARNING", verbose: bool = False, quiet: bool = False
+) -> logging.Logger:
     """Configure root logging.
 
-    ``--verbose`` forces DEBUG; otherwise the ``level`` argument is honored (so
-    ``GLM_OCR_LOG_LEVEL`` / ``settings.log_level`` actually takes effect — the
-    audit found the level was previously discarded).
+    ``--verbose`` forces DEBUG; ``--quiet`` without ``--verbose`` caps at
+    WARNING so stdout/stderr stay clean for scripting; otherwise ``level``
+    (``GLM_OCR_LOG_LEVEL`` / ``settings.log_level``) is honored.
     """
     if verbose:
         log_level = logging.DEBUG
     else:
         log_level = getattr(logging, str(level).upper(), logging.WARNING)
+        if quiet and log_level < logging.WARNING:
+            log_level = logging.WARNING
 
     logging.basicConfig(
         level=log_level,
@@ -32,6 +37,52 @@ def setup_logging(level: str = "WARNING", verbose: bool = False) -> logging.Logg
     )
 
     return logging.getLogger("glm_ocr")
+
+
+_USERINFO_RE = re.compile(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]+@")
+_AUTH_LINE_RE = re.compile(r"(?i)(?P<k>\b(?:proxy-)?authorization\b[\"']?\s*[=:]\s*)[^\r\n]*")
+_BEARER_RE = re.compile(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]+")
+_KV_RE = re.compile(
+    r"(?i)(?P<k>\b(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|x-api-key)\b"
+    r"[\"']?\s*[=:]\s*)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s\"',&;}]+)"
+)
+_KNOWN_KEY_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{10,}|hf_[A-Za-z0-9]{10,})\b")
+_ENV_SECRET_NAMES = (
+    "OPENAI_API_KEY",
+    "GLM_OCR_VLLM_API_KEY",
+    "OLLAMA_API_KEY",
+    "HF_TOKEN",
+    "HUGGING_FACE_HUB_TOKEN",
+)
+REDACTED = "***"
+
+
+def collect_env_secrets(*extra: str | None) -> tuple[str, ...]:
+    """Collect configured credential values so error messages can scrub them."""
+    values: list[str] = []
+    for name in _ENV_SECRET_NAMES:
+        val = os.environ.get(name, "").strip()
+        if val and val.upper() != "EMPTY":
+            values.append(val)
+    for item in extra:
+        if item and item.strip() and item.strip().upper() != "EMPTY":
+            values.append(item.strip())
+    return tuple(dict.fromkeys(values))
+
+
+def redact_credentials(text: str, secrets: tuple[str, ...] = ()) -> str:
+    """Scrub URL userinfo, auth headers, bearer tokens, and API keys from text."""
+    if not text:
+        return text
+    text = _USERINFO_RE.sub(r"\g<scheme>" + REDACTED + "@", text)
+    text = _AUTH_LINE_RE.sub(lambda m: m.group("k") + REDACTED, text)
+    text = _BEARER_RE.sub(lambda m: m.group(0).split()[0] + " " + REDACTED, text)
+    text = _KV_RE.sub(lambda m: m.group("k") + REDACTED, text)
+    text = _KNOWN_KEY_RE.sub(REDACTED, text)
+    all_secrets = collect_env_secrets(*secrets)
+    for secret in sorted(all_secrets, key=len, reverse=True):
+        text = text.replace(secret, REDACTED)
+    return text
 
 
 def is_supported_file(file_path: Path) -> bool:
@@ -85,25 +136,26 @@ def load_image(image_path: Path) -> Image.Image:
         raise FileNotFoundError(f"Image not found: {image_path}")
 
     try:
-        image = Image.open(image_path)
-        if image.mode not in ("RGB", "L"):
-            image = image.convert("RGB")
+        with Image.open(image_path) as opened:
+            image: Image.Image = (
+                opened.convert("RGB") if opened.mode not in ("RGB", "L") else opened.copy()
+            )
         return image
     except Exception as e:
-        raise ValueError(f"Failed to load image {image_path}: {e}")
+        raise ValueError(f"Failed to load image {image_path}: {e}") from e
 
 
-def resize_image_if_needed(image: Image.Image, max_dimension: int) -> Image.Image:
+def resize_image_if_needed(image: Image.Image, max_dimension: int | None) -> Image.Image:
     """Resize image if it exceeds max_dimension to prevent timeouts.
 
     Args:
         image: PIL Image to potentially resize
-        max_dimension: Maximum allowed width or height. 0 disables resizing.
+        max_dimension: Maximum allowed width or height. 0 or None disables resizing.
 
     Returns:
         Resized image if needed, otherwise the original image
     """
-    if max_dimension <= 0:
+    if not max_dimension or max_dimension <= 0:
         return image
 
     width, height = image.size

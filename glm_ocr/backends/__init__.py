@@ -1,5 +1,7 @@
 """Backend implementations for GLM-OCR."""
 
+from typing import Any
+
 from glm_ocr.backends.base import Backend, TransientError
 from glm_ocr.backends.ollama import OllamaBackend
 from glm_ocr.backends.vllm import VLLMBackend
@@ -19,12 +21,12 @@ def create_backend(
     max_dimension: int | None = None,
     max_retries: int | None = None,
     retry_delay: float | None = None,
-    **kwargs,
+    **kwargs: Any,
 ) -> Backend:
     """Factory function to create the appropriate backend.
 
     Args:
-        backend_type: "transformers" (default), "ollama", or "vllm"
+        backend_type: "ollama" (default), "transformers", or "vllm"
         model_name: Model name/identifier
         max_dimension: Maximum image dimension for resizing
         max_retries: Maximum number of retries for transient errors
@@ -37,10 +39,14 @@ def create_backend(
     backend_type = backend_type.lower()
 
     if backend_type == "transformers":
-        from glm_ocr.backends.transformers import TransformersBackend
+        from glm_ocr.backends.transformers import DEFAULT_MODEL_ID, TransformersBackend
 
-        # Map short names to HuggingFace model IDs
-        hf_model = model_name if "/" in model_name else "zai-org/GLM-OCR"
+        # Map short default names to HuggingFace model IDs
+        hf_model = (
+            DEFAULT_MODEL_ID
+            if not model_name or model_name in ("glm-ocr", "GLM-OCR")
+            else model_name
+        )
         return TransformersBackend(
             model_name=hf_model,
             max_dimension=max_dimension,
@@ -63,6 +69,7 @@ def create_backend(
             max_retries=max_retries,
             retry_delay=retry_delay,
             base_url=kwargs.get("vllm_base_url"),
+            api_key=kwargs.get("vllm_api_key"),
         )
     else:
         raise ValueError(

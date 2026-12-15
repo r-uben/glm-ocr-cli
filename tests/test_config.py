@@ -12,6 +12,8 @@ class TestSettings:
         assert s.vllm_base_url == "http://localhost:8080/v1"
         assert s.max_dimension == 2048
         assert s.max_retries == 3
+        assert s.log_level == "WARNING"
+        assert s.vllm_api_key is None
 
     def test_env_prefix(self, monkeypatch):
         monkeypatch.setenv("GLM_OCR_BACKEND", "vllm")

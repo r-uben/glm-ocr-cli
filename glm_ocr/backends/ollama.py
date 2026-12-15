@@ -8,16 +8,17 @@ from pathlib import Path
 import requests
 from PIL import Image
 
-from glm_ocr.backends.base import Backend, TransientError
+from glm_ocr.backends.base import Backend, TransientError, validate_response_text
 from glm_ocr.config import settings
-from glm_ocr.utils import clean_ocr_output, resize_image_if_needed
+from glm_ocr.utils import clean_ocr_output, redact_credentials, resize_image_if_needed
 
 logger = logging.getLogger(__name__)
 
 OLLAMA_API_URL = "http://localhost:11434"
+_ERROR_BODY_CHARS = 300
 
 # HTTP status codes that indicate transient errors worth retrying
-_TRANSIENT_STATUS_CODES = {429, 500, 502, 503, 504}
+_TRANSIENT_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 
 
 class OllamaBackend(Backend):
@@ -48,7 +49,7 @@ class OllamaBackend(Backend):
         try:
             response = requests.get(f"{self.ollama_url}/api/tags", timeout=5)
             return response.status_code == 200
-        except requests.exceptions.ConnectionError:
+        except requests.RequestException:
             return False
 
     def _check_model_available(self) -> bool:
@@ -56,7 +57,12 @@ class OllamaBackend(Backend):
             response = requests.get(f"{self.ollama_url}/api/tags", timeout=5)
             if response.status_code == 200:
                 models = response.json().get("models", [])
-                return any(self.model_name in m.get("name", "") for m in models)
+                return any(
+                    m.get("name", "") == self.model_name
+                    or m.get("name", "").startswith(f"{self.model_name}:")
+                    or self.model_name in m.get("name", "")
+                    for m in models
+                )
             return False
         except Exception:
             return False
@@ -67,12 +73,12 @@ class OllamaBackend(Backend):
             logger.info("Model already loaded")
             return
 
-        logger.info(f"Connecting to Ollama at {self.ollama_url}")
+        safe_url = redact_credentials(self.ollama_url)
+        logger.info(f"Connecting to Ollama at {safe_url}")
 
         if not self._check_ollama_running():
             raise RuntimeError(
-                f"Ollama is not running at {self.ollama_url}. "
-                "Please start Ollama with: ollama serve"
+                f"Ollama is not running at {safe_url}. Please start Ollama with: ollama serve"
             )
 
         if not self._check_model_available():
@@ -89,12 +95,15 @@ class OllamaBackend(Backend):
         logger.info("Model connection closed")
 
     def _image_to_base64(self, image: Image.Image) -> str:
+        if image.mode not in ("RGB", "L"):
+            image = image.convert("RGB")
         buffer = io.BytesIO()
         image.save(buffer, format="JPEG", quality=95)
         return base64.b64encode(buffer.getvalue()).decode("utf-8")
 
     def _call_ollama_api(self, image_b64: str, prompt: str) -> str:
         """Make the Ollama API call, raising TransientError for retryable failures."""
+        safe_url = redact_credentials(self.ollama_url)
         try:
             response = requests.post(
                 f"{self.ollama_url}/api/generate",
@@ -111,19 +120,34 @@ class OllamaBackend(Backend):
                 timeout=600,
             )
         except requests.exceptions.Timeout as e:
-            raise TransientError("Ollama request timed out", original=e)
+            raise TransientError("Ollama request timed out", original=e) from e
         except requests.exceptions.ConnectionError as e:
-            raise TransientError(f"Lost connection to Ollama at {self.ollama_url}", original=e)
+            raise TransientError(f"Lost connection to Ollama at {safe_url}", original=e) from e
+        except requests.RequestException as e:
+            raise RuntimeError(f"Ollama request failed: {redact_credentials(str(e))}") from e
 
         if response.status_code in _TRANSIENT_STATUS_CODES:
-            raise TransientError(
-                f"Ollama API returned HTTP {response.status_code}: {response.text}"
-            )
+            body = redact_credentials(response.text or "")[:_ERROR_BODY_CHARS]
+            raise TransientError(f"Ollama API returned HTTP {response.status_code}: {body}")
 
-        if response.status_code != 200:
-            raise RuntimeError(f"Ollama API error: {response.text}")
+        if not (200 <= response.status_code < 300):
+            body = redact_credentials(response.text or "")[:_ERROR_BODY_CHARS]
+            raise RuntimeError(f"Ollama API error (HTTP {response.status_code}): {body}")
 
-        return response.json().get("response", "")
+        try:
+            data = response.json()
+        except ValueError as e:
+            raise RuntimeError(
+                f"Ollama API returned invalid JSON (HTTP {response.status_code})"
+            ) from e
+
+        if isinstance(data, dict) and data.get("error"):
+            err = redact_credentials(str(data["error"]))
+            raise RuntimeError(f"Ollama API error: {err}")
+
+        raw_text = str(data.get("response") or "") if isinstance(data, dict) else ""
+        done_reason = data.get("done_reason") if isinstance(data, dict) else None
+        return validate_response_text(raw_text, done_reason)
 
     def process_image(
         self,
@@ -140,9 +164,8 @@ class OllamaBackend(Backend):
             image_path = Path(image)
             if not image_path.exists():
                 raise FileNotFoundError(f"Image not found: {image_path}")
-            image = Image.open(image_path)
-            if image.mode != "RGB":
-                image = image.convert("RGB")
+            with Image.open(image_path) as opened:
+                image = opened.convert("RGB") if opened.mode != "RGB" else opened.copy()
 
         if prompt is None:
             prompt = self.get_prompt(task)
@@ -154,5 +177,5 @@ class OllamaBackend(Backend):
 
         raw_text = self._retry(self._call_ollama_api, image_b64, prompt)
         if return_raw:
-            return raw_text
-        return clean_ocr_output(raw_text)
+            return str(raw_text)
+        return str(clean_ocr_output(raw_text))
